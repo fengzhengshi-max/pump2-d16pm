@@ -22,13 +22,13 @@
 //
 // Exits are fast and mechanical: take-profit, hard stop, trailing exit off the
 // peak, a time stop, and leaving when sell flow takes over. Each stake is at
-// most 0.12 SOL of the 10 SOL bankroll, so no handful of losers can threaten
+// most 0.07 SOL of the 10 SOL bankroll, so no handful of losers can threaten
 // the drawdown guardrail. Deterministic: no clock, no randomness, no network.
 
 import { LAMPORTS_PER_SOL, runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
 const SOL = Number(LAMPORTS_PER_SOL);
-const MAX_STAKE = 120_000_000n; // 0.12 SOL per strict-path coin
+const MAX_STAKE = 70_000_000n; // 0.07 SOL per strict-path coin
 const PACE_STAKE = 30_000_000n; // 0.03 SOL for pacing-fallback coins
 const MIN_STAKE = 25_000_000n; // above the 0.01 SOL round-trip floor
 const WINDOW = 120; // slots of flow judged for momentum (~48s)
@@ -184,15 +184,15 @@ await runBot({
       const momentum =
         age >= 80 &&
         age <= 900 &&
-        buyers.size >= 5 &&
-        buyVol >= 1.2 &&
-        buyVol >= sellVol * 3 + 0.2 &&
+        buyers.size >= 6 &&
+        buyVol >= 1.6 &&
+        buyVol >= sellVol * 3.5 + 0.2 &&
         windowGain >= 0.04 &&
         windowGain <= 0.5 &&
         price / c.firstPrice <= 2.5;
       const deepDip =
         age >= 300 &&
-        dip >= 0.55 &&
+        dip >= 0.6 &&
         buyers.size >= 2 &&
         buyVol >= 0.5 &&
         buyVol >= sellVol * 3 &&

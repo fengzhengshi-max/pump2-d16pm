@@ -7,20 +7,23 @@
 Deterministic paper-trading bot for the Pump.fun 6H paper sprint (10 SOL paper
 bankroll, ranked by net PnL). Paper money only; no real funds are traded.
 
-Most fresh pump.fun curves die quietly. The ones that move usually show it
-early as breadth: several distinct buyers pushing buy volume well past sell
-volume while price climbs — not one wallet painting the chart. This bot buys a
-coin once, early, only when that breadth is visible and price has risen
-moderately (not already vertical), sizes each bet small and under the
-per-order reserve cap, and leaves fast:
+Most fresh pump.fun curves die quietly, and chasing every early pump just
+donates fees. This bot trades selectively and small, through two entry paths:
 
-- take-profit, hard stop-loss, and a trailing exit off the peak gain;
-- a time stop so dead money frees its position slot;
-- an exit when sell flow takes over the recent window.
+- momentum: a coin a few minutes old where at least six distinct buyers pushed
+  buy volume well past sell volume and price rose moderately, without having
+  already multiplied from launch;
+- deep dip: an older coin that retraced most of its run but where buy flow
+  has decisively returned.
 
-Rotating through many small round trips clears the minimum-coins guardrail
-instead of betting the sprint on a few names. At most five positions are open
-at once, each at most 0.35 SOL, so drawdown stays far from the cap.
+A pacing fallback takes looser signals at tiny size if entries run behind the
+rate needed to clear the minimum-coins guardrail. Buy orders carry a tight
+slippage limit so the two-slot latency gap never makes us pay the top of a
+pump. Exits are fast and mechanical: take-profit, hard stop-loss, a trailing
+exit off the peak gain, a time stop, and leaving when sell flow takes over.
+
+At most five positions are open at once, each at most 0.07 SOL of the 10 SOL
+bankroll, so drawdown stays far from the cap.
 
 No clock, no randomness, no network: decisions come only from the batch data,
 so two runs produce identical orders.
