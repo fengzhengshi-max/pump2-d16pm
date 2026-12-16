@@ -1,27 +1,38 @@
-// Breadth-confirmed momentum scalper for the Pump.fun 6H paper sprint.
+// Selective breadth scalper for the Pump.fun 6H paper sprint.
 //
 // Protocol shape: after the hello message, every batch carries this slot's events,
-// fills and account; the reply is the orders decided on that batch (they fill a
-// couple of slots later, so slippage limits matter). Paper money only.
+// fills and account; the reply is the orders decided on that batch. Orders fill
+// a couple of slots later, so a tight buy-slippage limit is essential: without
+// it we keep paying the top of a two-slot pump and donating the reversion.
+// Paper money only; no real funds are traded.
 //
-// Idea: most fresh pump.fun curves die quietly, but the ones that move usually
-// show it early as *breadth* — several distinct buyers pushing buy volume well
-// past sell volume while price climbs, not one wallet painting the chart. So we
-// only buy a coin once, early, when that breadth is visible and price has risen
-// moderately (not already vertical), size each bet small against the 10 SOL
-// bankroll and under the per-order reserve cap, and leave fast: hard stop,
-// take-profit, trailing exit off the peak, a time stop, and an exit when sell
-// flow takes over. Rotating through many small round trips also clears the
-// minimum-coins guardrail instead of betting the sprint on a few names.
-// Deterministic: no clock, no randomness, no network — only batch data.
+// Lessons baked in from grading the first version on the dev window: chasing
+// every early pump overtrades (hundreds of coins, fees alone eat the bankroll,
+// win rate near a quarter). This version trades far less and smaller:
+//
+//  * Momentum path — a coin a few minutes old (not brand new, not stale) where
+//    at least five distinct buyers pushed buy volume to triple sell volume and
+//    price rose moderately, without having already multiplied from launch.
+//  * Deep-dip path — an older coin that retraced more than half from its peak
+//    but where buy flow has decisively returned; buying capitulation with
+//    confirmation instead of buying strength at any price.
+//  * Pacing fallback — if entries are running behind the rate needed to clear
+//    the minimum-coins guardrail, looser signals are taken at tiny size, so
+//    breadth never depends on the strict paths firing often enough.
+//
+// Exits are fast and mechanical: take-profit, hard stop, trailing exit off the
+// peak, a time stop, and leaving when sell flow takes over. Each stake is at
+// most 0.12 SOL of the 10 SOL bankroll, so no handful of losers can threaten
+// the drawdown guardrail. Deterministic: no clock, no randomness, no network.
 
 import { LAMPORTS_PER_SOL, runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
 const SOL = Number(LAMPORTS_PER_SOL);
-const MAX_STAKE = 350_000_000n; // 0.35 SOL per coin
-const MIN_STAKE = 40_000_000n; // 0.04 SOL: comfortably above the 0.01 round-trip floor
-const WINDOW = 120; // slots of flow we judge momentum on (~48s)
-const BUY_SLIPPAGE_BPS = 1000;
+const MAX_STAKE = 120_000_000n; // 0.12 SOL per strict-path coin
+const PACE_STAKE = 30_000_000n; // 0.03 SOL for pacing-fallback coins
+const MIN_STAKE = 25_000_000n; // above the 0.01 SOL round-trip floor
+const WINDOW = 120; // slots of flow judged for momentum (~48s)
+const BUY_SLIPPAGE_BPS = 250; // refuse to pay up after the latency gap
 const SELL_SLIPPAGE_BPS = 2000;
 
 interface Flow {
@@ -34,6 +45,7 @@ interface Flow {
 
 interface Coin {
   firstPrice: number;
+  peakPrice: number;
   trades: number;
   flow: Flow[];
   entered: boolean;
@@ -42,6 +54,8 @@ interface Coin {
 }
 
 const coins = new Map<string, Coin>();
+let firstSlot = -1;
+let entriesTaken = 0;
 
 function priceOf(vQuote: bigint, vToken: bigint): number {
   return vToken > 0n ? Number(vQuote) / Number(vToken) : 0;
@@ -51,17 +65,26 @@ await runBot({
   onBatch(state, batch) {
     const orders: OrderInput[] = [];
     const slot = batch.slot;
+    if (firstSlot < 0) firstSlot = slot;
     const touched = new Set<string>();
 
-    // Fold this batch's trades into per-coin flow history.
     for (const e of batch.events) {
       if (e.event !== 'TradeEvent') continue;
       const price = priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
       let c = coins.get(e.mint);
       if (!c) {
-        c = { firstPrice: price, trades: 0, flow: [], entered: false, entrySlot: -1, peakGain: 0 };
+        c = {
+          firstPrice: price,
+          peakPrice: price,
+          trades: 0,
+          flow: [],
+          entered: false,
+          entrySlot: -1,
+          peakGain: 0,
+        };
         coins.set(e.mint, c);
       }
+      if (price > c.peakPrice) c.peakPrice = price;
       c.trades += 1;
       c.flow.push({
         slot: e.slot,
@@ -77,22 +100,21 @@ await runBot({
     const pendingMints = new Set<string>();
     for (const p of state.pending.values()) pendingMints.add(p.order.mint);
 
-    // --- exits first: free the position slots before looking for entries ---
+    // --- exits first ---
     for (const [mint, pos] of state.positions) {
       if (pendingMints.has(mint)) continue;
       const curve = state.curves.get(mint);
       const c = coins.get(mint);
       if (!curve || curve.complete || pos.cost_lamports === 0n) continue;
       const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-      const value = Number(pos.token_amount) * price;
-      const gain = value / Number(pos.cost_lamports) - 1;
+      const gain = (Number(pos.token_amount) * price) / Number(pos.cost_lamports) - 1;
       if (c) {
         if (c.entrySlot < 0) c.entrySlot = slot;
         if (gain > c.peakGain) c.peakGain = gain;
       }
       const held = c && c.entrySlot >= 0 ? slot - c.entrySlot : 0;
-      let sellVol = 0;
       let buyVol = 0;
+      let sellVol = 0;
       if (c) {
         for (const f of c.flow) {
           if (f.buy) buyVol += f.sol;
@@ -100,12 +122,12 @@ await runBot({
         }
       }
       const exit =
-        gain >= 0.9 || // take profit
-        gain <= -0.28 || // hard stop
-        (c !== undefined && c.peakGain >= 0.35 && gain <= c.peakGain - 0.25) || // trailing
-        (held > 1200 && gain < 0.15) || // time stop: dead money leaves
-        held > 3000 || // never ride a coin for the whole sprint
-        (held > 200 && gain < 0.05 && sellVol > buyVol * 1.5 && sellVol > 0.3); // flow flipped
+        gain >= 0.45 ||
+        gain <= -0.14 ||
+        (c !== undefined && c.peakGain >= 0.25 && gain <= c.peakGain - 0.15) ||
+        (held > 600 && gain < 0.08) ||
+        held > 1800 ||
+        (held > 200 && gain < 0.03 && sellVol > buyVol * 1.5 && sellVol > 0.3);
       if (exit && orders.length < state.hello.caps.max_orders_per_batch) {
         orders.push({
           side: 'sell',
@@ -117,12 +139,13 @@ await runBot({
       }
     }
 
-    // --- entries: rank this batch's touched coins by breadth-confirmed momentum ---
+    // --- entries ---
     let freeSlots = state.hello.caps.max_open_positions - state.committedPositionCount();
-    // Sells decided above do not free a slot until they fill, so freeSlots is
-    // intentionally not increased for them.
     let freeCash = state.freeCashLamports();
     const tx = state.txFeeLamports();
+    // Pace: roughly one entry per 2000 slots keeps the coin-count guardrail
+    // comfortably clear over a six-hour window even if strict signals are rare.
+    const behindPace = entriesTaken < (slot - firstSlot) / 2000;
 
     interface Candidate {
       mint: string;
@@ -136,40 +159,64 @@ await runBot({
       const curve = state.curves.get(mint);
       if (!c || !curve || curve.complete || c.entered) continue;
       if (state.positions.has(mint) || pendingMints.has(mint)) continue;
-      if (c.trades < 10) continue;
-      const age = curve.created_slot === null ? 9999 : slot - curve.created_slot;
-      if (age < 20 || age > 2500) continue;
+      if (c.trades < 8) continue;
+      const age = curve.created_slot === null ? 99999 : slot - curve.created_slot;
       const realSol = Number(curve.real_quote_reserves) / SOL;
-      if (realSol < 1.5 || realSol > 70) continue;
+      if (realSol < 2 || realSol > 60) continue;
 
       let buyVol = 0;
       let sellVol = 0;
-      let buys = 0;
       const buyers = new Set<string>();
       for (const f of c.flow) {
         if (f.buy) {
           buyVol += f.sol;
-          buys += 1;
           buyers.add(f.user);
         } else {
           sellVol += f.sol;
         }
       }
-      if (buys < 4 || buyers.size < 3) continue;
-      if (buyVol < 0.8 || buyVol < sellVol * 2.2 + 0.3) continue;
-
       const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
       const windowStart = c.flow.length > 0 ? c.flow[0].price : price;
-      if (windowStart <= 0 || c.firstPrice <= 0) continue;
+      if (windowStart <= 0 || c.firstPrice <= 0 || c.peakPrice <= 0) continue;
       const windowGain = price / windowStart - 1;
-      if (windowGain < 0.08 || windowGain > 1.8) continue; // moving, not vertical
-      if (price / c.firstPrice > 4) continue; // already ran: chasing tops loses
+      const dip = 1 - price / c.peakPrice;
 
+      const momentum =
+        age >= 80 &&
+        age <= 900 &&
+        buyers.size >= 5 &&
+        buyVol >= 1.2 &&
+        buyVol >= sellVol * 3 + 0.2 &&
+        windowGain >= 0.04 &&
+        windowGain <= 0.5 &&
+        price / c.firstPrice <= 2.5;
+      const deepDip =
+        age >= 300 &&
+        dip >= 0.55 &&
+        buyers.size >= 2 &&
+        buyVol >= 0.5 &&
+        buyVol >= sellVol * 3 &&
+        windowGain >= -0.3 &&
+        windowGain <= 0.4;
+      const pacing =
+        behindPace &&
+        age >= 80 &&
+        age <= 3000 &&
+        buyers.size >= 3 &&
+        buyVol >= 0.6 &&
+        buyVol >= sellVol * 2 &&
+        windowGain >= 0 &&
+        windowGain <= 0.8 &&
+        price / c.firstPrice <= 3;
+      if (!momentum && !deepDip && !pacing) continue;
+
+      const strict = momentum || deepDip;
       const cap = (state.maxBuyLamports(mint) * 95n) / 100n;
-      const stake = cap < MAX_STAKE ? cap : MAX_STAKE;
+      const wanted = strict ? MAX_STAKE : PACE_STAKE;
+      const stake = cap < wanted ? cap : wanted;
       if (stake < MIN_STAKE) continue;
-
-      const score = buyers.size * 2 + Math.min(buyVol, 10) + windowGain * 5 - sellVol;
+      const score =
+        (strict ? 100 : 0) + buyers.size * 2 + Math.min(buyVol, 10) + windowGain * 5 - sellVol;
       candidates.push({ mint, score, stake });
     }
 
@@ -183,6 +230,7 @@ await runBot({
         c.entrySlot = slot;
         c.peakGain = 0;
       }
+      entriesTaken += 1;
       orders.push({
         side: 'buy',
         mint: cand.mint,
